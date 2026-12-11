@@ -528,6 +528,17 @@ class AdaLayerNormContinuous(nn.Module):
         x = self.norm(x) * (1 + scale) + shift
         return x
 
+def _remember_feature(cache, current, name, feature):
+    current["module"] = name
+    taylor_cache_init(cache, current)
+    derivative_approximation(cache, current, feature)
+
+
+def _predict_feature(cache, current, name):
+    features = cache["cache"][-1][current["stream"]][current["layer"]]
+    return taylor_formula(features[name], current["step"] - current["activated_steps"][-1])
+
+
 class HunyuanVideoSingleTransformerBlock(nn.Module):
     def __init__(
         self,
@@ -566,40 +577,34 @@ class HunyuanVideoSingleTransformerBlock(nn.Module):
         temb: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         image_rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        cache_dic: Optional[Dict] = None,
+        current: Optional[Dict] = None,
     ) -> torch.Tensor:
         text_seq_length = encoder_hidden_states.shape[1]
-        hidden_states = torch.cat([hidden_states, encoder_hidden_states], dim=1)
+        residual = torch.cat([hidden_states, encoder_hidden_states], dim=1)
+        norm_hidden_states, gate = self.norm(residual, emb=temb)
 
-        residual = hidden_states
+        if current is not None and current["type"] == "taylor_cache":
+            features = _predict_feature(cache_dic, current, "total")
+        else:
+            mlp_hidden_states = self.act_mlp(self.proj_mlp(norm_hidden_states))
+            norm_hidden_states, norm_encoder_hidden_states = (
+                norm_hidden_states[:, :-text_seq_length, :],
+                norm_hidden_states[:, -text_seq_length:, :],
+            )
+            attn_output, context_attn_output = self.attn(
+                hidden_states=norm_hidden_states,
+                encoder_hidden_states=norm_encoder_hidden_states,
+                attention_mask=attention_mask,
+                image_rotary_emb=image_rotary_emb,
+            )
+            attn_output = torch.cat([attn_output, context_attn_output], dim=1)
+            features = torch.cat([attn_output, mlp_hidden_states], dim=2)
+            if current is not None:
+                _remember_feature(cache_dic, current, "total", features)
 
-        # 1. Input normalization
-        norm_hidden_states, gate = self.norm(hidden_states, emb=temb)
-        mlp_hidden_states = self.act_mlp(self.proj_mlp(norm_hidden_states))
-
-        norm_hidden_states, norm_encoder_hidden_states = (
-            norm_hidden_states[:, :-text_seq_length, :],
-            norm_hidden_states[:, -text_seq_length:, :],
-        )
-
-        # 2. Attention
-        attn_output, context_attn_output = self.attn(
-            hidden_states=norm_hidden_states,
-            encoder_hidden_states=norm_encoder_hidden_states,
-            attention_mask=attention_mask,
-            image_rotary_emb=image_rotary_emb,
-        )
-        attn_output = torch.cat([attn_output, context_attn_output], dim=1)
-
-        # 3. Modulation and residual connection
-        hidden_states = torch.cat([attn_output, mlp_hidden_states], dim=2)
-        hidden_states = gate * self.proj_out(hidden_states)
-        hidden_states = hidden_states + residual
-
-        hidden_states, encoder_hidden_states = (
-            hidden_states[:, :-text_seq_length, :],
-            hidden_states[:, -text_seq_length:, :],
-        )
-        return hidden_states, encoder_hidden_states
+        hidden_states = gate * self.proj_out(features) + residual
+        return hidden_states[:, :-text_seq_length, :], hidden_states[:, -text_seq_length:, :]
 
 
 class HunyuanVideoTransformerBlock(nn.Module):
@@ -644,38 +649,46 @@ class HunyuanVideoTransformerBlock(nn.Module):
         temb: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         freqs_cis: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        cache_dic: Optional[Dict] = None,
+        current: Optional[Dict] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        # 1. Input normalization
         norm_hidden_states, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.norm1(hidden_states, emb=temb)
         norm_encoder_hidden_states, c_gate_msa, c_shift_mlp, c_scale_mlp, c_gate_mlp = self.norm1_context(encoder_hidden_states, emb=temb)
+        predict = current is not None and current["type"] == "taylor_cache"
 
-        # 2. Joint attention
-        attn_output, context_attn_output = self.attn(
-            hidden_states=norm_hidden_states,
-            encoder_hidden_states=norm_encoder_hidden_states,
-            attention_mask=attention_mask,
-            image_rotary_emb=freqs_cis,
-        )
+        if predict:
+            attn_output = _predict_feature(cache_dic, current, "img_attn")
+            context_attn_output = _predict_feature(cache_dic, current, "txt_attn")
+        else:
+            attn_output, context_attn_output = self.attn(
+                hidden_states=norm_hidden_states,
+                encoder_hidden_states=norm_encoder_hidden_states,
+                attention_mask=attention_mask,
+                image_rotary_emb=freqs_cis,
+            )
+            if current is not None:
+                _remember_feature(cache_dic, current, "img_attn", attn_output)
+                _remember_feature(cache_dic, current, "txt_attn", context_attn_output)
 
-        # 3. Modulation and residual connection
         hidden_states = hidden_states + attn_output * gate_msa
         encoder_hidden_states = encoder_hidden_states + context_attn_output * c_gate_msa
 
-        norm_hidden_states = self.norm2(hidden_states)
-        norm_encoder_hidden_states = self.norm2_context(encoder_hidden_states)
-
-        norm_hidden_states = norm_hidden_states * (1 + scale_mlp) + shift_mlp
-        norm_encoder_hidden_states = norm_encoder_hidden_states * (1 + c_scale_mlp) + c_shift_mlp
-
-        # 4. Feed-forward
-        ff_output = self.ff(norm_hidden_states)
-        context_ff_output = self.ff_context(norm_encoder_hidden_states)
+        if predict:
+            ff_output = _predict_feature(cache_dic, current, "img_mlp")
+            context_ff_output = _predict_feature(cache_dic, current, "txt_mlp")
+        else:
+            norm_hidden_states = self.norm2(hidden_states) * (1 + scale_mlp) + shift_mlp
+            norm_encoder_hidden_states = self.norm2_context(encoder_hidden_states) * (1 + c_scale_mlp) + c_shift_mlp
+            ff_output = self.ff(norm_hidden_states)
+            context_ff_output = self.ff_context(norm_encoder_hidden_states)
+            if current is not None:
+                _remember_feature(cache_dic, current, "img_mlp", ff_output)
+                _remember_feature(cache_dic, current, "txt_mlp", context_ff_output)
 
         hidden_states = hidden_states + gate_mlp * ff_output
         encoder_hidden_states = encoder_hidden_states + c_gate_mlp * context_ff_output
 
         return hidden_states, encoder_hidden_states
-
 
 
 # class HunyuanVideoSingleTransformerBlock(nn.Module):
@@ -1286,76 +1299,26 @@ class HunyuanVideoTransformer3DModelPacked(ModelMixin, ConfigMixin, PeftAdapterM
 
 
 
-        if self.enable_taylorseer:
-            cache_dic = kwargs.get("cache_dic", None)
-            current = kwargs.get("current", None)
-            # print(current['step'])
-            cal_type(cache_dic, current)
-
-            # print(current['type'])
-
-            current['stream'] = 'double_stream'
-            for block_id, block in enumerate(self.transformer_blocks):
-                current['layer'] = block_id
-                hidden_states, encoder_hidden_states = self.gradient_checkpointing_method(
-                    block,
-                    hidden_states,
-                    encoder_hidden_states,
-                    temb,
-                    attention_mask,
-                    rope_freqs,
-                    cache_dic, ##
-                    current, ##
-                )
-
-
-            current['stream'] = 'single_stream'
-            for block_id, block in enumerate(self.single_transformer_blocks):
-                current['layer'] = block_id
-                hidden_states, encoder_hidden_states = self.gradient_checkpointing_method(
-                    block,
-                    hidden_states,
-                    encoder_hidden_states,
-                    temb,
-                    attention_mask,
-                    rope_freqs,
-                    cache_dic, ##
-                    current, ##
-                )
+        cache_dic = kwargs.get("cache_dic")
+        current = kwargs.get("current")
+        if not self.enable_taylorseer or cache_dic is None or current is None:
+            # True CFG evaluates its negative branch without cache state.
+            cache_dic = current = None
         else:
-            cache_dic = kwargs.get("cache_dic", None)
-            current = kwargs.get("current", None)
             cal_type(cache_dic, current)
 
-            current['type']='full'
-
-            current['stream'] = 'double_stream'
-            for block_id, block in enumerate(self.transformer_blocks):
-                current['layer'] = block_id
+        for stream, blocks in (
+            ("double_stream", self.transformer_blocks),
+            ("single_stream", self.single_transformer_blocks),
+        ):
+            if current is not None:
+                current["stream"] = stream
+            for block_id, block in enumerate(blocks):
+                if current is not None:
+                    current["layer"] = block_id
                 hidden_states, encoder_hidden_states = self.gradient_checkpointing_method(
-                    block,
-                    hidden_states,
-                    encoder_hidden_states,
-                    temb,
-                    attention_mask,
-                    rope_freqs,
-                    cache_dic, ##
-                    current, ##
-                )
-
-
-            current['stream'] = 'single_stream'
-            for block_id, block in enumerate(self.single_transformer_blocks):
-                current['layer'] = block_id
-                hidden_states, encoder_hidden_states = self.gradient_checkpointing_method(
-                    block,
-                    hidden_states,
-                    encoder_hidden_states,
-                    temb,
-                    attention_mask,
-                    rope_freqs,
-                    cache_dic, ##
-                    current, ##
+                    block, hidden_states, encoder_hidden_states, temb,
+                    attention_mask, rope_freqs, cache_dic, current,
                 )
 
         hidden_states = self.gradient_checkpointing_method(self.norm_out, hidden_states, temb)
