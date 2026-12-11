@@ -28,6 +28,8 @@ def cache_init(num_steps, model_kwargs=None):
     cache_dic['fresh_threshold'] = 5
     cache_dic['max_order'] = 0
     cache_dic['first_enhance'] = 1
+    # Opt in to storing single-stream features after the output projection.
+    cache_dic['projected_single_stream'] = False
 
     current = {}
     current['step']=0

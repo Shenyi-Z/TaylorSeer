@@ -584,6 +584,7 @@ class HunyuanVideoSingleTransformerBlock(nn.Module):
         residual = torch.cat([hidden_states, encoder_hidden_states], dim=1)
         norm_hidden_states, gate = self.norm(residual, emb=temb)
 
+        projected_cache = current is not None and cache_dic.get("projected_single_stream", False)
         if current is not None and current["type"] == "taylor_cache":
             features = _predict_feature(cache_dic, current, "total")
         else:
@@ -600,10 +601,13 @@ class HunyuanVideoSingleTransformerBlock(nn.Module):
             )
             attn_output = torch.cat([attn_output, context_attn_output], dim=1)
             features = torch.cat([attn_output, mlp_hidden_states], dim=2)
+            if projected_cache:
+                features = self.proj_out(features)
             if current is not None:
                 _remember_feature(cache_dic, current, "total", features)
 
-        hidden_states = gate * self.proj_out(features) + residual
+        projected = features if projected_cache else self.proj_out(features)
+        hidden_states = gate * projected + residual
         return hidden_states[:, :-text_seq_length, :], hidden_states[:, -text_seq_length:, :]
 
 
